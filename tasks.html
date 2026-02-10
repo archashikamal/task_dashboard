@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>My Tasks</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        /* Specific overrides for single user view */
+        .single-user-container {
+            max-width: 800px;
+            margin: 0 auto;
+            background: var(--card-bg);
+            border-radius: 12px;
+            box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);
+            overflow: hidden;
+            min-height: 300px;
+        }
+
+        .error-state {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            text-align: center;
+            padding: 2rem;
+            color: var(--text-secondary);
+        }
+
+        .task-list-header {
+            padding: 1.5rem;
+            border-bottom: 1px solid var(--border-color);
+            background: #f8fafc;
+        }
+
+        .task-list-header h1 {
+            font-size: 1.5rem;
+            color: var(--text-primary);
+            margin: 0;
+            margin-bottom: 1rem;
+        }
+
+        .task-number {
+            font-weight: 600;
+            color: var(--text-secondary);
+            margin-right: 1rem;
+            min-width: 2rem;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div id="app-container">
+        <div class="loading-state">Loading tasks...</div>
+    </div>
+
+    <script>
+        // ------------------------------------------------------------------
+        // CONFIGURATION
+        // ------------------------------------------------------------------
+        const supabaseUrl = 'https://zuqnyxuanozeshmsddhx.supabase.co';
+        const supabaseKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inp1cW55eHVhbm96ZXNobXNkZGh4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NTk2NjEyODIsImV4cCI6MjA3NTIzNzI4Mn0.HXTUbD0PY61T6Z2WRuJNb53ZqM-4mMDxH7VeGMvKGUE';
+
+        // Initialize Supabase
+        const supabaseLib = window.supabase || window.Supabase;
+        const supabaseClient = supabaseLib.createClient(supabaseUrl, supabaseKey);
+
+        const appContainer = document.getElementById('app-container');
+
+        // State
+        let allTasks = [];
+        let currentUser = null;
+        let currentFilter = {
+            date: 'Today', // 'Today', 'This Week', 'This Month'
+            status: 'Pending' // 'Pending', 'Completed'
+        };
+
+        async function init() {
+            // 1. Get phone from URL
+            const urlParams = new URLSearchParams(window.location.search);
+            let phone = urlParams.get('phone');
+
+            if (!phone && window.location.search.includes('phone%3D')) {
+                const parts = window.location.search.split('phone%3D');
+                if (parts.length > 1) phone = parts[1].split('&')[0];
+            }
+            if (!phone && window.location.search.includes('phone%3d')) {
+                const parts = window.location.search.split('phone%3d');
+                if (parts.length > 1) phone = parts[1].split('&')[0];
+            }
+
+            if (!phone) {
+                renderError('Link is broken. <br>Missing `?phone=` in the URL.');
+                return;
+            }
+
+            try {
+                // 2. Fetch User
+                const { data: users, error: userError } = await supabaseClient
+                    .from('siya_users')
+                    .select('id, name')
+                    .eq('phone_number', phone)
+                    .limit(1);
+
+                if (userError) throw userError;
+
+                if (!users || users.length === 0) {
+                    renderError(`No user found with phone: <strong>${escapeHtml(phone)}</strong>`);
+                    return;
+                }
+
+                currentUser = users[0];
+
+                // 3. Fetch Tasks (Filter out NULL due_date)
+                const { data: tasks, error: tasksError } = await supabaseClient
+                    .from('siya_tasks')
+                    .select('*')
+                    .eq('assigned_to', currentUser.id)
+                    .not('due_date', 'is', null) // STRICT FILTER
+                    .order('due_date', { ascending: true });
+
+                if (tasksError) throw tasksError;
+
+                allTasks = tasks;
+                renderApp();
+
+            } catch (error) {
+                console.error('Error:', error);
+                renderError('Something went wrong. Please try again.');
+            }
+        }
+
+        function renderError(message) {
+            appContainer.innerHTML = `
+                <div class="error-state">
+                    <h2>${message}</h2>
+                </div>
+            `;
+        }
+
+        function renderApp() {
+            // Filter Logic
+            const filteredTasks = applyFilters(allTasks);
+
+            const groupedTasks = groupTasksForDisplay(filteredTasks);
+
+            let tasksContentHtml = '';
+
+            // Check if we have any tasks to show
+            const hasTasks = Object.values(groupedTasks).some(group => group.length > 0);
+
+            if (!hasTasks) {
+                tasksContentHtml = `
+                    <div class="empty-state">
+                        No tasks for selected filter
+                    </div>
+                `;
+            } else {
+                tasksContentHtml = '<div class="task-list">';
+                let globalIndex = 0;
+
+                // Defined order of sections
+                // "No Date" is removed from UI per requirement (and already filtered from DB)
+                const groups = ['Overdue', 'Today', 'This Week', 'This Month', 'Later'];
+
+                groups.forEach(groupName => {
+                    const tasksInGroup = groupedTasks[groupName] || [];
+                    if (tasksInGroup.length > 0) {
+                        tasksContentHtml += `<div class="group-header">${groupName}</div>`;
+
+                        tasksInGroup.forEach(task => {
+                            globalIndex++;
+                            const dueDate = task.due_date ? new Date(task.due_date).toLocaleDateString() : 'No date';
+                            const isCompleted = task.task_status && (task.task_status.toLowerCase() === 'completed');
+
+                            tasksContentHtml += `
+                                <div class="task-item" id="task-${task.id}">
+                                    <span class="task-number">#${globalIndex}</span>
+                                    <div class="task-info">
+                                        <span class="task-title" style="${isCompleted ? 'text-decoration: line-through; color: var(--text-secondary);' : ''}">${escapeHtml(task.task_title)}</span>
+                                        ${task.description ? `<p class="task-description">${escapeHtml(task.description)}</p>` : ''}
+                                    </div>
+                                    <div class="task-status-container">
+                                        <span class="task-date" style="font-size: 0.75rem; color: var(--text-secondary); margin-right: 0.5rem;">${dueDate}</span>
+                                        <label class="toggle-switch">
+                                            <input type="checkbox" ${isCompleted ? 'checked' : ''} onchange="updateTaskStatus('${task.id}', this.checked)">
+                                            <span class="slider"></span>
+                                        </label>
+                                    </div>
+                                </div>
+                            `;
+                        });
+                    }
+                });
+                tasksContentHtml += '</div>';
+            }
+
+            appContainer.innerHTML = `
+                <div class="dashboard-container">
+                    <div class="single-user-container">
+                        <header class="task-list-header">
+                            <h1>Tasks for ${escapeHtml(currentUser.name)}</h1>
+                            
+                            <div class="filter-container">
+                                <div class="date-tabs">
+                                    <button class="date-tab ${currentFilter.date === 'Today' ? 'active' : ''}" onclick="setFilter('date', 'Today')">Today</button>
+                                    <button class="date-tab ${currentFilter.date === 'This Week' ? 'active' : ''}" onclick="setFilter('date', 'This Week')">This Week</button>
+                                    <button class="date-tab ${currentFilter.date === 'This Month' ? 'active' : ''}" onclick="setFilter('date', 'This Month')">This Month</button>
+                                </div>
+                                
+                                <div class="status-filter" onclick="toggleStatusFilter()">
+                                    <div class="status-option ${currentFilter.status === 'Pending' ? 'active' : ''}" onclick="event.stopPropagation(); setFilter('status', 'Pending')">Pending</div>
+                                    <div class="status-option ${currentFilter.status === 'Completed' ? 'active' : ''}" onclick="event.stopPropagation(); setFilter('status', 'Completed')">Completed</div>
+                                </div>
+                            </div>
+                        </header>
+                        ${tasksContentHtml}
+                    </div>
+                </div>
+            `;
+        }
+
+        // Optimistic UI Update
+        // Optimistic UI Update
+        async function updateTaskStatus(taskId, isChecked) {
+            const newStatus = isChecked ? 'Completed' : 'Pending';
+            const originalStatus = isChecked ? 'Pending' : 'Completed'; // For rollback
+
+            // 1. Optimistic Update in Local State
+            const taskIndex = allTasks.findIndex(t => t.id === taskId);
+            if (taskIndex > -1) {
+                allTasks[taskIndex].task_status = newStatus;
+                // DO NOT re-render app here. It causes the task to disappear if it doesn't match filter.
+                // Instead, just update the visual style of this specific row.
+                updateTaskRowVisuals(taskId, isChecked);
+            }
+
+            try {
+                // 2. Database Update
+                const { error } = await supabaseClient
+                    .from('siya_tasks')
+                    .update({ task_status: newStatus })
+                    .eq('id', taskId);
+
+                if (error) throw error;
+
+                console.log(`Successfully updated task ${taskId} to ${newStatus}`);
+
+            } catch (err) {
+                console.error('Error updating task:', err);
+                // 3. Rollback on Error
+                if (taskIndex > -1) {
+                    allTasks[taskIndex].task_status = originalStatus;
+                    // Revert visuals
+                    const originalChecked = originalStatus === 'Completed';
+                    const checkbox = document.querySelector(`#task-${taskId} input[type="checkbox"]`);
+                    if (checkbox) checkbox.checked = originalChecked;
+                    updateTaskRowVisuals(taskId, originalChecked);
+
+                    alert('Failed to update task. Changes reverted.');
+                }
+            }
+        }
+
+        function updateTaskRowVisuals(taskId, isCompleted) {
+            const row = document.getElementById(`task-${taskId}`);
+            if (!row) return;
+
+            const title = row.querySelector('.task-title');
+            if (title) {
+                if (isCompleted) {
+                    title.style.textDecoration = 'line-through';
+                    title.style.color = 'var(--text-secondary)';
+                } else {
+                    title.style.textDecoration = 'none';
+                    title.style.color = '';
+                }
+            }
+        }
+
+        // Expose to window
+        window.updateTaskStatus = updateTaskStatus;
+
+
+        // Filter State Management
+        window.setFilter = function (type, value) {
+            currentFilter[type] = value;
+            renderApp();
+        };
+
+        window.toggleStatusFilter = function () {
+            // No-op, managed by options
+        };
+
+        function applyFilters(tasks) {
+            return tasks.filter(task => {
+                // 0. Global Filter: No Date (Should already be filtered by DB, but safe to keep)
+                if (!task.due_date) return false;
+
+                // 1. Status Filter
+                const isCompleted = task.task_status && (task.task_status.toLowerCase() === 'completed');
+                if (currentFilter.status === 'Pending' && isCompleted) return false;
+                if (currentFilter.status === 'Completed' && !isCompleted) return false;
+
+                // 2. Date Filter
+                const taskDate = new Date(task.due_date);
+                taskDate.setHours(0, 0, 0, 0);
+                const today = new Date();
+                today.setHours(0, 0, 0, 0);
+
+                if (currentFilter.date === 'Today') {
+                    // Today + Overdue
+                    return taskDate <= today;
+                }
+
+                if (currentFilter.date === 'This Week') {
+                    // Week logic
+                    const startOfWeek = new Date(today);
+                    startOfWeek.setDate(today.getDate() - today.getDay());
+                    const endOfWeek = new Date(today);
+                    endOfWeek.setDate(today.getDate() + (6 - today.getDay()));
+                    return taskDate >= startOfWeek && taskDate <= endOfWeek;
+                }
+
+                if (currentFilter.date === 'This Month') {
+                    // Month logic
+                    const startOfMonth = new Date(today.getFullYear(), today.getMonth(), 1);
+                    const endOfMonth = new Date(today.getFullYear(), today.getMonth() + 1, 0);
+                    return taskDate >= startOfMonth && taskDate <= endOfMonth;
+                }
+
+                return false;
+            });
+        }
+
+        function groupTasksForDisplay(tasks) {
+            const groups = {
+                'Overdue': [],
+                'Today': [],
+                'This Week': [],
+                'This Month': [],
+                'Later': []
+            };
+
+            const today = new Date();
+            today.setHours(0, 0, 0, 0);
+
+            const startOfWeek = new Date(today);
+            startOfWeek.setDate(today.getDate() - today.getDay());
+            const endOfWeek = new Date(today);
+            endOfWeek.setDate(today.getDate() + (6 - today.getDay()));
+
+            const startOfMonth = new Date(today.getFullYear(), today.getMonth(), 1);
+            const endOfMonth = new Date(today.getFullYear(), today.getMonth() + 1, 0);
+
+            tasks.forEach(task => {
+                if (!task.due_date) return; // Skip no date
+
+                const taskDate = new Date(task.due_date);
+                taskDate.setHours(0, 0, 0, 0);
+
+                if (taskDate < today) {
+                    groups['Overdue'].push(task);
+                } else if (taskDate.getTime() === today.getTime()) {
+                    groups['Today'].push(task);
+                } else if (taskDate <= endOfWeek) {
+                    groups['This Week'].push(task);
+                } else if (taskDate <= endOfMonth) {
+                    groups['This Month'].push(task);
+                } else {
+                    groups['Later'].push(task);
+                }
+            });
+
+            return groups;
+        }
+
+        function escapeHtml(str) {
+            if (!str) return '';
+            return str
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#039;');
+        }
+
+        init();
+    </script>
+</body>
+
+</html>
